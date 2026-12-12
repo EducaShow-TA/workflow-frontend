@@ -43,9 +43,10 @@ interface ConfirmacionRegistro {
 const { solicitar } = useApi()
 const { listar: listarPeriodos } = usePeriodosAcademicos()
 const { listar: listarEstudiantes } = useEstudiantesMatriculables()
-const { listar, registrar, descargarEvidencia } = useCalificaciones()
+const { listar, registrar, descargarEvidencia, cargaMasiva } = useCalificaciones()
 
 const periodos = ref<PeriodoAcademico[]>([])
+const anhioSeleccionado = ref(new Date().getFullYear())
 const estudiantes = ref<EstudianteMatriculable[]>([])
 const areas = ref<AreaCatalogo[]>([])
 const calificaciones = ref<Calificacion[]>([])
@@ -59,11 +60,15 @@ const motivo = ref('')
 const evidenciaUrl = ref('')
 const archivo = ref<File | null>(null)
 const inputArchivo = ref<HTMLInputElement | null>(null)
+const inputCargaMasiva = ref<HTMLInputElement | null>(null)
 const cargando = ref(true)
 const consultando = ref(false)
 const guardando = ref(false)
 const descargandoId = ref<number | null>(null)
+const cargandoMasivo = ref(false)
 const error = ref('')
+const avisoCargaMasiva = ref('')
+const erroresCargaMasiva = ref<string[]>([])
 const confirmacionRegistro = ref<ConfirmacionRegistro | null>(null)
 let secuenciaConsulta = 0
 
@@ -77,6 +82,23 @@ const competencias = computed(() => {
   }
   return [...unicas.values()].sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'))
 })
+const anhosDisponibles = computed(() => {
+  const anhos = new Set(periodos.value.map((periodo) => Number(periodo.fechaInicio.slice(0, 4))))
+  anhos.add(new Date().getFullYear())
+  return [...anhos].sort((a, b) => b - a)
+})
+const periodosDelAnhio = computed(() =>
+  periodos.value.filter((periodo) => Number(periodo.fechaInicio.slice(0, 4)) === anhioSeleccionado.value),
+)
+
+function etiquetaCompetencia(competencia: CompetenciaCatalogo): string {
+  const uuidDelCodigo = competencia.codigo.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)?.[0]
+  if (!uuidDelCodigo || !competencia.nombre.toLowerCase().endsWith(uuidDelCodigo.toLowerCase())) {
+    return competencia.nombre
+  }
+
+  return competencia.nombre.slice(0, -uuidDelCodigo.length).trimEnd()
+}
 
 const matriculas = computed<MatriculaConfirmada[]>(() => {
   if (periodoId.value === null) return []
@@ -104,10 +126,7 @@ const competenciaSeleccionada = computed(() =>
 const totalCalificados = computed(() => calificaciones.value.length)
 
 function descripcionPeriodo(periodo: PeriodoAcademico): string {
-  return conAnhio(
-    formatearSeccionCompleta(periodo.numeroGrado, periodo.seccion, periodo.nivelEducativo),
-    periodo.fechaInicio.slice(0, 4),
-  )
+  return formatearSeccionCompleta(periodo.numeroGrado, periodo.seccion, periodo.nivelEducativo)
 }
 function formatearFecha(fecha: string): string {
   const valor = new Date(fecha)
@@ -123,6 +142,29 @@ function cambiarArchivo(evento: Event): void {
   const elemento = evento.target as HTMLInputElement
   archivo.value = elemento.files?.[0] ?? null
   limpiarAvisos()
+}
+async function cargarArchivoMasivo(evento: Event): Promise<void> {
+  const entrada = evento.target as HTMLInputElement
+  const archivoSeleccionado = entrada.files?.[0]
+  if (!archivoSeleccionado || periodoId.value === null || !competenciaCodigo.value) return
+  cargandoMasivo.value = true
+  error.value = ''
+  avisoCargaMasiva.value = ''
+  erroresCargaMasiva.value = []
+  try {
+    const resultado = await cargaMasiva(periodoId.value, competenciaCodigo.value, bimestre.value, archivoSeleccionado)
+    avisoCargaMasiva.value =
+      resultado.filasRechazadas === 0
+        ? `Se cargaron ${resultado.filasValidas} notas; se revisaron ${resultado.totalFilas} filas.`
+        : `Se cargaron ${resultado.filasValidas} notas; ${resultado.filasRechazadas} filas fueron rechazadas.`
+    erroresCargaMasiva.value = resultado.errores
+    await cargarCalificaciones()
+  } catch (fallo: unknown) {
+    error.value = obtenerMensajeError(fallo, 'No se pudo realizar la carga masiva de notas.')
+  } finally {
+    cargandoMasivo.value = false
+    entrada.value = ''
+  }
 }
 function limpiarFormulario(): void {
   nota.value = notaExistente.value?.nota ?? 'A'
@@ -145,7 +187,10 @@ async function cargarCatalogos(): Promise<void> {
     periodos.value = listaPeriodos
     estudiantes.value = listaEstudiantes
     areas.value = listaAreas
-    periodoId.value = listaPeriodos[0]?.periodoId ?? null
+    anhioSeleccionado.value = new Date().getFullYear()
+    periodoId.value =
+      listaPeriodos.find((periodo) => Number(periodo.fechaInicio.slice(0, 4)) === anhioSeleccionado.value)?.periodoId ??
+      null
     competenciaCodigo.value = competencias.value[0]?.codigo ?? ''
   } catch (fallo: unknown) {
     error.value = obtenerMensajeError(fallo, 'No fue posible consultar los datos académicos.')
@@ -172,6 +217,9 @@ async function cargarCalificaciones(): Promise<void> {
 watch(periodoId, () => {
   matriculaId.value = null
   limpiarFormulario()
+})
+watch(anhioSeleccionado, () => {
+  periodoId.value = periodosDelAnhio.value[0]?.periodoId ?? null
 })
 watch(matriculaId, () => {
   confirmacionRegistro.value = null
@@ -253,7 +301,9 @@ async function guardar(): Promise<void> {
     await registrar(solicitud, archivo.value)
     confirmacionRegistro.value = {
       estudiante: matriculaSeleccionada.value?.estudiante ?? 'Estudiante seleccionado',
-      competencia: competenciaSeleccionada.value?.nombre ?? 'competencia seleccionada',
+      competencia: competenciaSeleccionada.value
+        ? etiquetaCompetencia(competenciaSeleccionada.value)
+        : 'competencia seleccionada',
       nota: solicitud.nota,
       notaAnterior: existente?.nota ?? null,
     }
@@ -300,13 +350,19 @@ async function descargar(item: Calificacion): Promise<void> {
       <p v-if="cargando" role="status">Cargando datos académicos...</p>
       <div v-else class="campos">
         <div class="campo">
-          <label for="periodo-calificacion">Período académico</label>
-          <select id="periodo-calificacion" v-model.number="periodoId" :disabled="!periodos.length">
-            <option v-for="periodo in periodos" :key="periodo.periodoId" :value="periodo.periodoId">
+          <label for="anhio-calificacion">Año escolar</label>
+          <select id="anhio-calificacion" v-model.number="anhioSeleccionado">
+            <option v-for="anhio in anhosDisponibles" :key="anhio" :value="anhio">{{ anhio }}</option>
+          </select>
+        </div>
+        <div class="campo">
+          <label for="periodo-calificacion">Grado y sección</label>
+          <select id="periodo-calificacion" v-model.number="periodoId" :disabled="!periodosDelAnhio.length">
+            <option v-for="periodo in periodosDelAnhio" :key="periodo.periodoId" :value="periodo.periodoId">
               {{ descripcionPeriodo(periodo) }}
             </option>
           </select>
-          <small v-if="!periodos.length">Primero abre el año escolar desde Grados/Secciones.</small>
+          <small v-if="!periodosDelAnhio.length">No hay grados y secciones para el año {{ anhioSeleccionado }}.</small>
         </div>
 
         <div class="campo">
@@ -319,7 +375,7 @@ async function descargar(item: Calificacion): Promise<void> {
           <label for="competencia-calificacion">Competencia</label>
           <select id="competencia-calificacion" v-model="competenciaCodigo" :disabled="!competencias.length">
             <option v-for="competencia in competencias" :key="competencia.codigo" :value="competencia.codigo">
-              {{ competencia.nombre }}
+              {{ etiquetaCompetencia(competencia) }}
             </option>
           </select>
           <small v-if="!competencias.length">Primero registra competencias activas en el catálogo.</small>
@@ -463,6 +519,40 @@ async function descargar(item: Calificacion): Promise<void> {
       </form>
     </section>
 
+    <section class="tarjeta" aria-labelledby="titulo-carga-masiva">
+      <div class="encabezado-seccion">
+        <div>
+          <h2 id="titulo-carga-masiva">Carga masiva de notas</h2>
+          <p class="ayuda">
+            Como administrador, puedes cargar notas para la competencia y el bimestre seleccionados. Se aceptan CSV, XLS
+            y XLSX.
+          </p>
+        </div>
+        <input
+          ref="inputCargaMasiva"
+          class="entrada-oculta"
+          type="file"
+          accept=".csv,.xls,.xlsx,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          @change="cargarArchivoMasivo"
+        />
+        <button
+          type="button"
+          class="boton-secundario"
+          :disabled="cargandoMasivo || cargando || !periodoSeleccionado || !competenciaSeleccionada"
+          @click="inputCargaMasiva?.click()"
+        >
+          {{ cargandoMasivo ? 'Cargando notas…' : 'Subir CSV o Excel' }}
+        </button>
+      </div>
+      <p v-if="avisoCargaMasiva" class="aviso aviso-exito" role="status">{{ avisoCargaMasiva }}</p>
+      <ul v-if="erroresCargaMasiva.length" class="errores-carga" aria-label="Filas rechazadas">
+        <li v-for="(detalle, indice) in erroresCargaMasiva.slice(0, 10)" :key="indice">{{ detalle }}</li>
+      </ul>
+      <p v-if="erroresCargaMasiva.length > 10" class="ayuda">
+        Se muestran 10 de {{ erroresCargaMasiva.length }} incidencias.
+      </p>
+    </section>
+
     <section class="tarjeta" aria-labelledby="titulo-seguimiento">
       <div class="encabezado-seccion">
         <div>
@@ -566,6 +656,21 @@ async function descargar(item: Calificacion): Promise<void> {
   border: 1px solid var(--color-border);
   border-radius: 12px;
   box-shadow: 0 2px 9px rgb(0 0 0 / 3%);
+}
+.entrada-oculta {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+.errores-carga {
+  margin: 12px 0 0;
+  padding-left: 22px;
+  color: #a12622;
+  font-size: 13px;
 }
 h2 {
   margin: 0 0 12px;

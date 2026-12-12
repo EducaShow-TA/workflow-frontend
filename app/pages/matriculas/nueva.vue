@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import type {
   ErrorConfirmacionMatricula,
   EstudianteMatriculable,
   IncidenciaConfirmacionMatricula,
+  MatriculaApi,
 } from '~/types/matricula'
 import type { SolicitudCompromisoPago } from '~/types/compromisoPago'
 import type { PeriodoAcademico } from '~/types/periodoAcademico'
@@ -13,6 +14,14 @@ import { useMatriculas } from '~/composables/useMatriculas'
 import { usePeriodoMatricula } from '~/composables/usePeriodoMatricula'
 import { usePeriodosAcademicos } from '~/composables/usePeriodosAcademicos'
 import { ErrorSolicitudApi } from '~/types/api'
+import { useConstanciaMatricula } from '~/composables/useConstanciaMatricula'
+import {
+  correspondeAlGrado,
+  etiquetaSituacion,
+  motivoNoCorresponde,
+  useSituacionMatricula,
+} from '~/composables/useSituacionMatricula'
+import type { SituacionMatricula } from '~/types/situacionMatricula'
 
 definePageMeta({ middleware: 'autenticacion' })
 
@@ -20,11 +29,16 @@ const { listar } = useEstudiantesMatriculables()
 const { listarPorAnhio } = usePeriodosAcademicos()
 const { obtenerPeriodoVigente } = usePeriodoMatricula()
 const { registrarMasivamente, retirar, confirmarMasivamente } = useMatriculas()
+const { descargar: descargarConstanciaPdf } = useConstanciaMatricula()
 
 const estudiantes = ref<EstudianteMatriculable[]>([])
 const periodos = ref<PeriodoAcademico[]>([])
 const ventanaVigente = ref<Awaited<ReturnType<typeof obtenerPeriodoVigente>>>(null)
 const periodoId = ref<number | null>(null)
+
+const { listarSituaciones } = useSituacionMatricula()
+const situaciones = ref(new Map<number, SituacionMatricula>())
+
 const gradoSeleccionado = ref(1)
 const busquedaEstudiante = ref('')
 const cargando = ref(true)
@@ -33,6 +47,11 @@ const error = ref('')
 const aviso = ref('')
 const avisoSeleccion = ref('')
 const confirmacionExitosa = ref(false)
+const constanciasGeneradas = ref<MatriculaApi[]>([])
+const seccionConfirmada = ref('')
+const busquedaConstancia = ref('')
+const descargandoConstanciaId = ref<number | null>(null)
+const errorConstancia = ref('')
 const modalCompromisoAbierto = ref(false)
 const avisoPendientes = ref('')
 const errorCompromiso = ref('')
@@ -50,14 +69,20 @@ const periodoSeleccionado = computed(() =>
 )
 const idsPeriodosDelAnhio = computed(() => new Set(periodos.value.map((periodo) => periodo.periodoId)))
 // Un estudiante con matrícula activa en cualquier sección del año ya no está disponible: el back no impide dos secciones.
-const estudiantesDisponibles = computed(() => {
-  if (!periodoSeleccionado.value) return []
-
-  return estudiantes.value.filter(
+const sinMatriculaEnElAnhio = computed(() =>
+  estudiantes.value.filter(
     (estudiante) =>
       !estudiante.matriculas.some(
         (matricula) => idsPeriodosDelAnhio.value.has(matricula.periodoId) && matricula.estado !== 'RETIRADA',
       ),
+  ),
+)
+const estudiantesDisponibles = computed(() => {
+  if (!periodoSeleccionado.value) return []
+  const grado = periodoSeleccionado.value.numeroGrado
+
+  return sinMatriculaEnElAnhio.value.filter((estudiante) =>
+    correspondeAlGrado(situaciones.value.get(estudiante.estudianteId), grado),
   )
 })
 const pendientesDeConfirmacion = computed(() => {
@@ -84,6 +109,21 @@ const resultadosBusqueda = computed(() => {
     .filter((estudiante) => !estudiantesSeleccionados.value.includes(estudiante.estudianteId))
     .filter((estudiante) => `${nombreCompleto(estudiante)} ${estudiante.dni}`.toLocaleLowerCase().includes(termino))
     .slice(0, 8)
+})
+
+const noCorrespondenBusqueda = computed(() => {
+  const termino = busquedaEstudiante.value.trim().toLocaleLowerCase()
+  if (termino.length < 2 || !periodoSeleccionado.value) return []
+  const grado = periodoSeleccionado.value.numeroGrado
+  return sinMatriculaEnElAnhio.value
+    .filter((estudiante) => `${nombreCompleto(estudiante)} ${estudiante.dni}`.toLocaleLowerCase().includes(termino))
+    .flatMap((estudiante) => {
+      const situacion = situaciones.value.get(estudiante.estudianteId)
+      return situacion && !correspondeAlGrado(situacion, grado)
+        ? [{ estudiante, motivo: motivoNoCorresponde(situacion) }]
+        : []
+    })
+    .slice(0, 3)
 })
 
 const vacantesDisponibles = computed(() => periodoSeleccionado.value?.vacantesDisponibles ?? 0)
@@ -119,6 +159,24 @@ const disponiblesSinAgregar = computed(() =>
     (estudiante) => !estudiantesSeleccionados.value.includes(estudiante.estudianteId),
   ),
 )
+const constancias = computed(() => {
+  const porId = new Map(estudiantes.value.map((estudiante) => [estudiante.estudianteId, estudiante]))
+  return constanciasGeneradas.value
+    .map((matricula) => {
+      const estudiante = porId.get(matricula.estudianteId)
+      return {
+        matriculaId: matricula.matriculaId,
+        nombre: estudiante ? nombreCompleto(estudiante) : `Estudiante ${matricula.estudianteId}`,
+        dni: estudiante?.dni ?? '',
+      }
+    })
+    .sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'))
+})
+const constanciasFiltradas = computed(() => {
+  const termino = busquedaConstancia.value.trim().toLocaleLowerCase()
+  if (!termino) return constancias.value
+  return constancias.value.filter((item) => `${item.nombre} ${item.dni}`.toLocaleLowerCase().includes(termino))
+})
 const nombreSeccionDestino = computed(() =>
   periodoSeleccionado.value
     ? formatearSeccionCompleta(periodoSeleccionado.value.numeroGrado, periodoSeleccionado.value.seccion)
@@ -237,7 +295,12 @@ async function cargarDatos(): Promise<void> {
       return
     }
 
-    const [estudiantesCargados, periodosCargados] = await Promise.all([listar(), listarPorAnhio(vigente.anhioEscolar)])
+    const [estudiantesCargados, periodosCargados, situacionesCargadas] = await Promise.all([
+      listar(),
+      listarPorAnhio(vigente.anhioEscolar),
+      listarSituaciones(vigente.anhioEscolar),
+    ])
+    situaciones.value = situacionesCargadas
     estudiantes.value = estudiantesCargados
     periodos.value = periodosCargados
     gradoSeleccionado.value = periodosCargados.some((periodo) => periodo.numeroGrado === 1)
@@ -293,6 +356,7 @@ async function confirmarSeleccion(compromiso: SolicitudCompromisoPago): Promise<
   error.value = ''
   errorCompromiso.value = ''
   incidenciasCompromiso.value = []
+  errorConstancia.value = ''
   try {
     const resultados = await confirmarMasivamente(
       periodoSeleccionado.value.periodoId,
@@ -300,15 +364,20 @@ async function confirmarSeleccion(compromiso: SolicitudCompromisoPago): Promise<
       compromiso,
     )
     modalCompromisoAbierto.value = false
+    seccionConfirmada.value = nombreSeccionDestino.value
+    busquedaConstancia.value = ''
+    constanciasGeneradas.value = resultados
     seleccionPendientes.value = []
     incidenciasCompromiso.value = []
     avisoPendientes.value = ''
     await cargarDatos()
     aviso.value =
       resultados.length === 1
-        ? `Se confirmó 1 matrícula. Se creó su compromiso "${compromiso.concepto}" y la primera boleta.`
-        : `Se confirmaron ${resultados.length} matrículas. Se creó el compromiso "${compromiso.concepto}" y la primera boleta de cada estudiante.`
+        ? `Se confirmó 1 matrícula. Se generó su constancia, el cargo de matrícula y el cronograma de pensiones.`
+        : `Se confirmaron ${resultados.length} matrículas. Se generaron las constancias y cargos de matrícula, además de los cronogramas de pensiones.`
     confirmacionExitosa.value = true
+    await nextTick()
+    document.getElementById('titulo-resultado')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   } catch (fallo: unknown) {
     if (fallo instanceof ErrorSolicitudApi && fallo.datos && typeof fallo.datos === 'object') {
       const respuesta = fallo.datos as Partial<ErrorConfirmacionMatricula>
@@ -322,6 +391,18 @@ async function confirmarSeleccion(compromiso: SolicitudCompromisoPago): Promise<
     )
   } finally {
     guardando.value = false
+  }
+}
+
+async function descargarConstancia(matriculaId: number): Promise<void> {
+  descargandoConstanciaId.value = matriculaId
+  errorConstancia.value = ''
+  try {
+    await descargarConstanciaPdf(matriculaId)
+  } catch (fallo: unknown) {
+    errorConstancia.value = obtenerMensajeError(fallo, 'No se pudo descargar la constancia de matrícula.')
+  } finally {
+    descargandoConstanciaId.value = null
   }
 }
 
@@ -344,7 +425,10 @@ onMounted(cargarDatos)
     <header class="encabezado-pagina">
       <div>
         <h1>Crear Matrícula</h1>
-        <p>Elige la sección, agrega estudiantes y confirma sus matrículas.</p>
+        <p>
+          Elige la sección y agrega estudiantes. El administrador confirma la primera matrícula y puede confirmar
+          renovaciones si el apoderado no puede hacerlo.
+        </p>
       </div>
       <span class="etiqueta-anhio">Año escolar {{ anhioMatricula ?? '—' }}</span>
     </header>
@@ -352,20 +436,16 @@ onMounted(cargarDatos)
     <section class="tarjeta" aria-labelledby="titulo-parametros">
       <div class="encabezado-tarjeta">
         <h2 id="titulo-parametros"><span class="numero-paso" aria-hidden="true">1</span>Destino de la matrícula</h2>
-        <p>Los estudiantes que agregues irán a esta sección.</p>
+        <p>Los cursos del grado y sección ya quedan disponibles mediante su horario anual.</p>
       </div>
 
       <div class="contenido-tarjeta">
         <div class="cuadricula-campos">
           <div class="campo">
             <label for="anhio-academico">Año Académico</label>
-            <input
-              id="anhio-academico"
-              :value="anhioMatricula ?? ''"
-              type="text"
-              readonly
-              aria-describedby="ayuda-anhio"
-            />
+            <output id="anhio-academico" class="valor-no-editable" aria-describedby="ayuda-anhio">
+              {{ anhioMatricula ?? '—' }}
+            </output>
             <small id="ayuda-anhio">Año de la ventana de matrícula vigente.</small>
           </div>
           <div class="campo">
@@ -447,9 +527,14 @@ onMounted(cargarDatos)
           >
           <AvisoMensaje v-if="avisoSeleccion" :mensaje="avisoSeleccion" tipo="advertencia" />
           <p v-if="vacantesDisponibles === 0" class="aviso-neutral">La sección no tiene vacantes disponibles.</p>
-          <ul v-else-if="resultadosBusqueda.length" class="resultados-busqueda">
+          <ul v-else-if="resultadosBusqueda.length || noCorrespondenBusqueda.length" class="resultados-busqueda">
             <li v-for="estudiante in resultadosBusqueda" :key="estudiante.estudianteId">
-              <span>{{ nombreCompleto(estudiante) }} — DNI {{ estudiante.dni }}</span>
+              <span
+                >{{ nombreCompleto(estudiante) }} — DNI {{ estudiante.dni }}
+                <small class="etiqueta-situacion">{{
+                  etiquetaSituacion(situaciones.get(estudiante.estudianteId))
+                }}</small></span
+              >
               <button
                 type="button"
                 class="boton-agregar"
@@ -458,6 +543,14 @@ onMounted(cargarDatos)
               >
                 Agregar
               </button>
+            </li>
+            <li
+              v-for="item in noCorrespondenBusqueda"
+              :key="`no-${item.estudiante.estudianteId}`"
+              class="no-corresponde"
+            >
+              <span>{{ nombreCompleto(item.estudiante) }} — DNI {{ item.estudiante.dni }}</span>
+              <small>No corresponde a {{ periodoSeleccionado?.numeroGrado }}.º: {{ item.motivo }}</small>
             </li>
           </ul>
           <p v-else-if="busquedaEstudiante.trim().length >= 2" class="aviso-neutral">
@@ -475,7 +568,12 @@ onMounted(cargarDatos)
             <p v-if="!estudiantesAgregados.length" class="aviso-neutral">Aún no agregaste estudiantes.</p>
             <ul v-else>
               <li v-for="estudiante in estudiantesAgregados" :key="estudiante.estudianteId">
-                <span>{{ nombreCompleto(estudiante) }} — DNI {{ estudiante.dni }}</span>
+                <span
+                  >{{ nombreCompleto(estudiante) }} — DNI {{ estudiante.dni }}
+                  <small class="etiqueta-situacion">{{
+                    etiquetaSituacion(situaciones.get(estudiante.estudianteId))
+                  }}</small></span
+                >
                 <button
                   type="button"
                   class="boton-quitar"
@@ -503,10 +601,55 @@ onMounted(cargarDatos)
     <PanelEstadoCarga v-if="cargando" :cargando="true" texto-carga="Cargando estudiantes y vacantes..." />
     <AvisoMensaje v-if="error" :mensaje="error" tipo="error" />
     <IncidenciasMatricula :incidencias="incidenciasCompromiso" />
-    <div v-if="aviso" class="aviso-exito">
-      <AvisoMensaje :mensaje="aviso" tipo="exito" />
-      <NuxtLink v-if="confirmacionExitosa" to="/finanzas" class="enlace-finanzas">Ver boletas en Finanzas →</NuxtLink>
-    </div>
+    <section
+      v-if="aviso && confirmacionExitosa"
+      class="tarjeta resultado-confirmacion"
+      aria-labelledby="titulo-resultado"
+    >
+      <div class="resultado-cabecera">
+        <span class="resultado-icono" aria-hidden="true">✓</span>
+        <div>
+          <h2 id="titulo-resultado">
+            {{ constancias.length === 1 ? '1 matrícula confirmada' : `${constancias.length} matrículas confirmadas` }}
+            <template v-if="seccionConfirmada">en {{ seccionConfirmada }}</template>
+          </h2>
+          <p>Se emitieron la boleta de matrícula y el cronograma de pensiones de cada estudiante.</p>
+        </div>
+        <NuxtLink to="/finanzas" class="boton-finanzas">Ver boletas en Finanzas</NuxtLink>
+      </div>
+      <div class="resultado-constancias">
+        <div class="resultado-subtitulo">
+          <h3>Constancias de matrícula</h3>
+          <input
+            v-if="constancias.length > 8"
+            v-model="busquedaConstancia"
+            type="search"
+            placeholder="Buscar por nombre o DNI"
+            aria-label="Buscar constancia por nombre o DNI"
+          />
+        </div>
+        <ul class="lista-constancias">
+          <li v-for="item in constanciasFiltradas" :key="item.matriculaId">
+            <span class="constancia-nombre">{{ item.nombre }}</span>
+            <span class="constancia-dni">{{ item.dni ? `DNI ${item.dni}` : '' }}</span>
+            <button
+              type="button"
+              class="boton-pdf"
+              :disabled="descargandoConstanciaId !== null"
+              :aria-label="`Descargar constancia de ${item.nombre}`"
+              @click="descargarConstancia(item.matriculaId)"
+            >
+              {{ descargandoConstanciaId === item.matriculaId ? 'Descargando…' : '⬇ PDF' }}
+            </button>
+          </li>
+          <li v-if="!constanciasFiltradas.length" class="constancia-vacia">
+            Ningún estudiante coincide con la búsqueda.
+          </li>
+        </ul>
+        <AvisoMensaje v-if="errorConstancia" :mensaje="errorConstancia" tipo="error" />
+      </div>
+    </section>
+    <AvisoMensaje v-else-if="aviso" :mensaje="aviso" tipo="exito" />
     <AvisoMensaje
       v-if="avisoPendientes && pendientesDeConfirmacion.length"
       :mensaje="avisoPendientes"
@@ -522,7 +665,7 @@ onMounted(cargarDatos)
       <div class="contenido-tarjeta">
         <p class="ayuda-pendientes">
           Reservan su vacante, pero todavía no aparecen en tareas, asistencia ni notas. Al confirmar se definen los
-          términos del compromiso de pago y se emite la primera boleta.
+          tarifas escolares, se emite una boleta de matrícula separada y se generan las cuotas de pensión.
         </p>
         <button type="button" class="boton-agregar" :disabled="guardando" @click="alternarSeleccionPendientes">
           {{ todosPendientesSeleccionados ? 'Quitar selección' : 'Seleccionar todos' }}
@@ -577,6 +720,8 @@ onMounted(cargarDatos)
       :abierta="modalCompromisoAbierto"
       :cantidad="seleccionPendientes.length"
       :anhio-escolar="anhioMatricula"
+      :monto-matricula="ventanaVigente?.montoMatricula ?? 0"
+      :monto-pension="ventanaVigente?.montoPension ?? 0"
       :destino="destinoConfirmacion"
       :procesando="guardando"
       :error="errorCompromiso"
@@ -664,20 +809,6 @@ onMounted(cargarDatos)
   border-color: #c3c6d7;
   color: #7a7d8a;
   cursor: not-allowed;
-}
-.aviso-exito {
-  display: grid;
-  gap: 8px;
-}
-.enlace-finanzas {
-  justify-self: start;
-  color: #004ac6;
-  font-size: 14px;
-  font-weight: 600;
-  text-decoration: none;
-}
-.enlace-finanzas:hover {
-  text-decoration: underline;
 }
 .ayuda-pendientes {
   margin: 0 0 8px;
@@ -830,7 +961,8 @@ onMounted(cargarDatos)
   font-weight: 600;
 }
 .campo select,
-.campo input {
+.campo input,
+.campo output {
   width: 100%;
   min-height: 44px;
   padding: 10px 12px;
@@ -839,8 +971,10 @@ onMounted(cargarDatos)
   background: white;
   color: #191c1e;
   font-size: 14px;
+  cursor: default;
 }
-.campo input[readonly] {
+.campo input[readonly],
+.campo output {
   background: #f2f4f6;
 }
 .campo small {
@@ -1058,6 +1192,159 @@ onMounted(cargarDatos)
   }
   .boton-agregar-todos {
     min-height: 44px;
+  }
+}
+
+.etiqueta-situacion {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #e0ecff;
+  color: #1e3a8a;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.no-corresponde {
+  color: #64748b;
+}
+
+.no-corresponde small {
+  font-size: 12px;
+}
+.resultado-confirmacion {
+  border-color: #9fd8b4;
+}
+.resultado-cabecera {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 24px;
+  background: #effaf3;
+}
+.resultado-cabecera h2 {
+  margin: 0;
+  color: #14532d;
+  font-size: 17px;
+}
+.resultado-cabecera p {
+  margin: 2px 0 0;
+  color: #3f6150;
+  font-size: 14px;
+}
+.resultado-icono {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 50%;
+  background: #1f9254;
+  color: white;
+  font-weight: 700;
+}
+.boton-finanzas {
+  margin-left: auto;
+  padding: 9px 14px;
+  border: 1px solid #004ac6;
+  border-radius: 8px;
+  background: white;
+  color: #004ac6;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.boton-finanzas:hover {
+  background: #eef3ff;
+}
+.resultado-constancias {
+  display: grid;
+  gap: 10px;
+  padding: 16px 24px 20px;
+}
+.resultado-subtitulo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.resultado-subtitulo h3 {
+  margin: 0;
+  color: #191c1e;
+  font-size: 15px;
+}
+.resultado-subtitulo input {
+  width: min(280px, 100%);
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid #c3c6d7;
+  border-radius: 8px;
+  font-size: 14px;
+}
+.lista-constancias {
+  max-height: 300px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid #e1e3ec;
+  border-radius: 8px;
+  list-style: none;
+}
+.lista-constancias li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #eef0f5;
+  font-size: 14px;
+}
+.lista-constancias li:last-child {
+  border-bottom: 0;
+}
+.constancia-nombre {
+  color: #191c1e;
+  font-weight: 600;
+}
+.constancia-dni {
+  color: #5b5f6e;
+  font-variant-numeric: tabular-nums;
+}
+.constancia-vacia {
+  color: #5b5f6e;
+}
+.boton-pdf {
+  padding: 5px 10px;
+  border: 1px solid #c3c6d7;
+  border-radius: 6px;
+  background: white;
+  color: #004ac6;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.boton-pdf:hover:not(:disabled) {
+  border-color: #004ac6;
+}
+.boton-pdf:disabled {
+  color: #7a7d8a;
+  cursor: not-allowed;
+}
+@media (max-width: 640px) {
+  .resultado-cabecera {
+    flex-wrap: wrap;
+  }
+  .boton-finanzas {
+    margin-left: 0;
+  }
+  .lista-constancias li {
+    grid-template-columns: 1fr auto;
+  }
+  .constancia-dni {
+    display: none;
   }
 }
 </style>

@@ -1,7 +1,15 @@
 <script setup lang="ts">
+import { obtenerFechaHoyIso } from '~/composables/useFechas'
 import { computed, ref, watch } from 'vue'
 import type { AreaOpcion, DocenteOpcion } from '~/types/sesionClase'
-import type { Aula, DiaSemana, SesionHorario, SolicitudSesionHorario, ValidacionSesion } from '~/types/horarioSeccion'
+import type {
+  Aula,
+  DisponibilidadDocenteHorario,
+  DiaSemana,
+  SesionHorario,
+  SolicitudSesionHorario,
+  ValidacionSesion,
+} from '~/types/horarioSeccion'
 import { etiquetaConflicto, nombreDia, useHorarioSeccion } from '~/composables/useHorarioSeccion'
 import { obtenerMensajeError } from '~/composables/useMensajesError'
 
@@ -16,11 +24,12 @@ const propiedades = defineProps<{
   docentes: DocenteOpcion[]
   aulas: Aula[]
   alumnos: number
+  anio: number
 }>()
 
 const emitir = defineEmits<{
   cerrar: []
-  guardada: [mensaje: string]
+  guardada: [mensaje: string, sesionQuitadaId?: number]
 }>()
 
 const api = useHorarioSeccion()
@@ -36,6 +45,8 @@ const validando = ref(false)
 const guardando = ref(false)
 const confirmarEliminar = ref(false)
 const error = ref('')
+const disponibilidad = ref<DisponibilidadDocenteHorario[]>([])
+const cargandoDisponibilidad = ref(false)
 let consulta = 0
 
 const solicitud = computed<SolicitudSesionHorario | null>(() =>
@@ -106,6 +117,19 @@ watch(solicitud, async (actual) => {
   }
 })
 
+watch(docenteId, async (id) => {
+  disponibilidad.value = []
+  if (!id) return
+  cargandoDisponibilidad.value = true
+  try {
+    disponibilidad.value = await api.listarDisponibilidadDocente(Number(id), propiedades.anio)
+  } catch (fallo: unknown) {
+    error.value = obtenerMensajeError(fallo, 'No se pudo consultar la disponibilidad del docente.')
+  } finally {
+    cargandoDisponibilidad.value = false
+  }
+})
+
 function textoAula(aula: Aula): string {
   const insuficiente = propiedades.alumnos > aula.capacidad ? ' · aforo insuficiente' : ''
   return `${aula.codigo} · ${aula.capacidad} personas${insuficiente}`
@@ -117,8 +141,13 @@ async function guardar(): Promise<void> {
   error.value = ''
   try {
     if (propiedades.sesion) {
-      await api.actualizar(propiedades.horarioId, propiedades.sesion.id, solicitud.value)
-      emitir('guardada', `Se actualizó la clase del ${nombreDia(propiedades.dia)} ${propiedades.franja}.`)
+      const actualizada = await api.actualizar(propiedades.horarioId, propiedades.sesion.id, solicitud.value)
+      const desdeManana = tipoVigencia.value === 'PERMANENTE' && (actualizada.vigenteDesde ?? '') > obtenerFechaHoyIso()
+      emitir(
+        'guardada',
+        `Se actualizó la clase del ${nombreDia(propiedades.dia)} ${propiedades.franja}.` +
+          (desdeManana ? ' La clase de hoy ya empezó: el cambio rige desde mañana.' : ''),
+      )
     } else {
       await api.agregar(propiedades.horarioId, solicitud.value)
       emitir('guardada', `Se asignó la clase del ${nombreDia(propiedades.dia)} ${propiedades.franja}.`)
@@ -136,7 +165,11 @@ async function eliminar(): Promise<void> {
   error.value = ''
   try {
     await api.eliminar(propiedades.horarioId, propiedades.sesion.id)
-    emitir('guardada', `Se quitó la clase del ${nombreDia(propiedades.dia)} ${propiedades.franja}.`)
+    emitir(
+      'guardada',
+      `Se quitó la clase del ${nombreDia(propiedades.dia)} ${propiedades.franja}.`,
+      propiedades.sesion.id,
+    )
   } catch (fallo: unknown) {
     error.value = obtenerMensajeError(fallo, 'No se pudo quitar la clase.')
   } finally {
@@ -169,6 +202,17 @@ async function eliminar(): Promise<void> {
             {{ docente.nombreCompleto }}
           </option>
         </select>
+        <small v-if="cargandoDisponibilidad" class="ayuda">Consultando disponibilidad…</small>
+        <div v-else-if="disponibilidad.length" class="disponibilidad-docente" role="note">
+          <strong>Horas ya asignadas en {{ anio }}:</strong>
+          <ul>
+            <li v-for="(ocupada, indice) in disponibilidad" :key="indice">
+              {{ nombreDia(ocupada.dia) }} {{ ocupada.horaInicio }}–{{ ocupada.horaFin }} · {{ ocupada.seccion }} ·
+              {{ ocupada.area }}
+            </li>
+          </ul>
+        </div>
+        <small v-else-if="docenteId" class="ayuda">Sin clases asignadas en el año.</small>
       </div>
       <div class="campo">
         <label for="sesion-aula">Aula <span class="obligatorio">*</span></label>
@@ -182,9 +226,12 @@ async function eliminar(): Promise<void> {
       <div v-if="sesion" class="campo">
         <label for="sesion-vigencia">Vigencia del cambio</label>
         <select id="sesion-vigencia" v-model="tipoVigencia" :disabled="guardando">
-          <option value="PERMANENTE">Permanente desde el próximo día</option>
+          <option value="PERMANENTE">Permanente desde hoy</option>
           <option value="TEMPORAL">Temporal por rango de fechas</option>
         </select>
+        <small v-if="tipoVigencia === 'PERMANENTE'" class="ayuda"
+          >Si la clase de hoy ya empezó, el cambio rige desde mañana.</small
+        >
       </div>
       <div v-if="sesion && tipoVigencia === 'TEMPORAL'" class="fechas-vigencia">
         <label class="campo" for="vigente-desde"
@@ -241,6 +288,17 @@ async function eliminar(): Promise<void> {
 </template>
 
 <style scoped>
+.disponibilidad-docente {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12px;
+}
+.disponibilidad-docente ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
 .formulario {
   display: flex;
   flex-direction: column;

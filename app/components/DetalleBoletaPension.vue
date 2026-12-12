@@ -102,6 +102,10 @@ onMounted(cargar)
           <dd>{{ formatearSeccion(boleta.grado, boleta.seccion) }}</dd>
         </div>
         <div>
+          <dt>Tipo de cargo</dt>
+          <dd>{{ boleta.tipoCargo === 'MATRICULA' ? 'Matrícula anual' : 'Pensión' }}</dd>
+        </div>
+        <div>
           <dt>Mes de cobro</dt>
           <dd>{{ boleta.mesCobro }}</dd>
         </div>
@@ -114,11 +118,11 @@ onMounted(cargar)
           <dd>{{ etiquetaEstadoBoleta(boleta.estadoPago) }}</dd>
         </div>
         <div>
-          <dt>Pensión</dt>
+          <dt>{{ boleta.tipoCargo === 'MATRICULA' ? 'Matrícula' : 'Pensión' }}</dt>
           <dd>{{ moneda.format(boleta.monto) }}</dd>
         </div>
         <div>
-          <dt>Mora</dt>
+          <dt>Recargo por mora</dt>
           <dd>{{ moneda.format(boleta.mora) }}</dd>
         </div>
         <div>
@@ -128,6 +132,10 @@ onMounted(cargar)
           </dd>
         </div>
       </dl>
+      <p class="ayuda-mora">
+        El estado «En mora» indica que la boleta venció sin pagarse. El recargo es un importe aparte y actualmente no
+        hay una penalidad configurada.
+      </p>
       <h3>Comprobantes registrados</h3>
       <p v-if="!recibos.length">No hay comprobantes registrados para esta boleta.</p>
       <ul v-else class="recibos">
@@ -223,6 +231,11 @@ dt {
 dd {
   margin: 6px 0;
   overflow-wrap: anywhere;
+}
+.ayuda-mora {
+  margin: 4px 0 20px;
+  color: #64748b;
+  font-size: 13px;
 }
 .campos {
   border: 0;

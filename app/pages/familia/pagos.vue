@@ -3,14 +3,17 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { obtenerMensajeError } from '~/composables/useMensajesError'
 import {
   NOMBRES_ESTADO_BOLETA,
+  alternarEnOrden,
   NOMBRES_SITUACION_COMPROMISO,
   boletasPagadas,
   boletasPorPagar,
   fechaPago,
   formatearSolesFamilia,
   nombrarMesBoleta,
+  seleccionInicial,
   usePagosFamilia,
 } from '~/composables/usePagosFamilia'
+import { obtenerFechaHoyIso } from '~/composables/useFechas'
 import { useEstadoSistema } from '~/composables/useParametrosSistema'
 import { useAutenticacionStore } from '~/stores/autenticacion'
 import type { BoletaFamilia, DeudaFamilia, PagosHijo } from '~/types/familia'
@@ -95,8 +98,16 @@ function alternarTodas(): void {
   seleccion.value = todasMarcadas.value ? [] : porPagar.value.map((boleta) => boleta.boletaId)
 }
 
-function seleccionarTodas(): void {
-  seleccion.value = porPagar.value.map((boleta) => boleta.boletaId)
+function seleccionarPorDefecto(): void {
+  seleccion.value = seleccionInicial(porPagar.value, obtenerFechaHoyIso())
+}
+
+function alternar(boleta: BoletaFamilia): void {
+  seleccion.value = alternarEnOrden(porPagar.value, seleccion.value, boleta.boletaId)
+}
+
+function porVencer(boleta: BoletaFamilia): boolean {
+  return boleta.estadoPago === 'PENDIENTE' && boleta.fechaVencimiento > `${obtenerFechaHoyIso().slice(0, 7)}-31`
 }
 
 async function cargar(): Promise<void> {
@@ -110,7 +121,7 @@ async function cargar(): Promise<void> {
         ? pedido
         : (hijos.value[0]?.estudianteId ?? null)
     }
-    seleccionarTodas()
+    seleccionarPorDefecto()
   } catch (fallo: unknown) {
     error.value = obtenerMensajeError(fallo, 'No se pudieron cargar tus pagos.')
   } finally {
@@ -139,10 +150,10 @@ async function alPagar(cantidad: number): Promise<void> {
 watch(estudianteId, () => {
   compromisoId.value = null
   verTodoHistorial.value = false
-  seleccionarTodas()
+  seleccionarPorDefecto()
 })
 
-watch(compromisoId, seleccionarTodas)
+watch(compromisoId, seleccionarPorDefecto)
 
 onMounted(() => {
   void cargarEstado(true)
@@ -155,7 +166,7 @@ onMounted(() => {
     <div class="docente-titulo">
       <div>
         <h1>Pagos</h1>
-        <p>Paga las pensiones de tus hijos y descarga tus comprobantes.</p>
+        <p>Paga las matrículas y pensiones de tus hijos y descarga tus comprobantes.</p>
       </div>
     </div>
 
@@ -264,7 +275,7 @@ onMounted(() => {
             <AvisoMensaje
               v-if="enMora"
               tipo="error"
-              :mensaje="`Tienes ${enMora} ${enMora === 1 ? 'boleta en mora' : 'boletas en mora'}. Te recomendamos pagar primero las más antiguas.`"
+              :mensaje="`Tienes ${enMora} ${enMora === 1 ? 'boleta en mora' : 'boletas en mora'}. ${enMora === 1 ? 'Ya está marcada: se paga primero.' : 'Ya están marcadas: se pagan primero.'}`"
             />
             <div class="docente-tarjeta lista-pagar">
               <table class="tabla-pagar">
@@ -278,7 +289,7 @@ onMounted(() => {
                         @change="alternarTodas"
                       />
                     </th>
-                    <th scope="col">Mes</th>
+                    <th scope="col">Concepto / mes</th>
                     <th scope="col">Vencimiento</th>
                     <th scope="col">Estado</th>
                     <th scope="col" class="monto">Monto</th>
@@ -292,21 +303,25 @@ onMounted(() => {
                   >
                     <td class="marca">
                       <input
-                        v-model="seleccion"
                         type="checkbox"
-                        :value="boleta.boletaId"
-                        :aria-label="`Seleccionar ${nombrarMesBoleta(boleta.mesCobro)}`"
+                        :checked="seleccion.includes(boleta.boletaId)"
+                        :aria-label="`Seleccionar ${boleta.tipoCargo === 'MATRICULA' ? 'matrícula' : 'pensión'} ${nombrarMesBoleta(boleta.mesCobro)}`"
+                        @change="alternar(boleta)"
                       />
                     </td>
                     <td>
-                      <strong>{{ nombrarMesBoleta(boleta.mesCobro) }}</strong>
+                      <strong>
+                        {{ boleta.tipoCargo === 'MATRICULA' ? 'Matrícula' : 'Pensión' }} ·
+                        {{ nombrarMesBoleta(boleta.mesCobro) }}
+                      </strong>
                     </td>
                     <td>
                       {{ boleta.estadoPago === 'EN_MORA' ? 'Venció' : 'Vence' }}
                       {{ fechaPago(boleta.fechaVencimiento) }}
                     </td>
                     <td>
-                      <span class="estado" :class="boleta.estadoPago.toLowerCase()">{{
+                      <span v-if="porVencer(boleta)" class="estado por-vencer">Por vencer</span>
+                      <span v-else class="estado" :class="boleta.estadoPago.toLowerCase()">{{
                         NOMBRES_ESTADO_BOLETA[boleta.estadoPago]
                       }}</span>
                     </td>
@@ -326,13 +341,13 @@ onMounted(() => {
                   :disabled="!seleccionadas.length || pagoNoDisponible"
                   @click="modalAbierto = true"
                 >
-                  {{ seleccionadas.length === porPagar.length ? 'Pagar todas' : 'Pagar seleccionadas' }}
+                  Pagar {{ formatearSolesFamilia(totalSeleccionado) }}
                 </button>
               </footer>
             </div>
             <p class="nota">
-              De la más antigua a la más reciente. Se pagan juntas en una sola operación: si una falla, no se cobra
-              ninguna.
+              Se pagan en orden, de la más antigua a la más reciente: al marcar un mes se incluyen los anteriores. Se
+              pagan juntas en una sola operación: si una falla, no se cobra ninguna.
             </p>
           </template>
         </section>
@@ -354,7 +369,7 @@ onMounted(() => {
             <table class="tabla-historial">
               <thead>
                 <tr>
-                  <th scope="col">Mes</th>
+                  <th scope="col">Concepto / mes</th>
                   <th scope="col">Pagado el</th>
                   <th scope="col">Medio</th>
                   <th scope="col" class="monto">Monto</th>
@@ -364,7 +379,10 @@ onMounted(() => {
               <tbody>
                 <tr v-for="boleta in historialVisible" :key="boleta.boletaId">
                   <td>
-                    <strong>{{ nombrarMesBoleta(boleta.mesCobro) }}</strong>
+                    <strong>
+                      {{ boleta.tipoCargo === 'MATRICULA' ? 'Matrícula' : 'Pensión' }} ·
+                      {{ nombrarMesBoleta(boleta.mesCobro) }}
+                    </strong>
                   </td>
                   <td>{{ boleta.comprobante ? fechaPago(boleta.comprobante.fechaEmision) : '—' }}</td>
                   <td>{{ boleta.comprobante?.medioPago === 'VIRTUAL' ? 'Virtual' : 'Presencial' }}</td>
@@ -829,5 +847,10 @@ tr.en-mora td {
   .boton-pagar {
     width: 100%;
   }
+}
+
+.estado.por-vencer {
+  background: #eef2f7;
+  color: #475569;
 }
 </style>

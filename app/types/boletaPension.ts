@@ -1,5 +1,6 @@
 export type EstadoBoleta = 'PENDIENTE' | 'EN_MORA' | 'PAGADA'
 export type MedioPago = 'PRESENCIAL' | 'VIRTUAL'
+export type TipoCargoBoleta = 'MATRICULA' | 'PENSION'
 
 /** Contrato del backend BoletaPensionResponse. */
 export interface BoletaPension {
@@ -14,10 +15,12 @@ export interface BoletaPension {
   seccion: string
   mesCobro: string
   monto: number
+  /** Recargo monetario por mora; no indica que el estado de pago sea EN_MORA. */
   mora: number
   montoTotal: number
   fechaVencimiento: string
   estadoPago: EstadoBoleta
+  tipoCargo: TipoCargoBoleta
   mecanismoGeneracion: 'AUTOMATICO' | 'MANUAL'
   fechaGeneracion: string
 }
@@ -85,6 +88,7 @@ export interface BoletaHistorial {
   fechaVencimiento: string
   montoTotal: number
   estadoPago: EstadoBoleta
+  tipoCargo: TipoCargoBoleta
   mecanismoGeneracion: 'AUTOMATICO' | 'MANUAL'
   numeroComprobante: string | null
 }
